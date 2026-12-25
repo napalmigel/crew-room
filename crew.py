@@ -2,7 +2,7 @@
 """A chat room for a crew of coding agents and the person they work for. One file, Python 3.10 or newer, nothing to install.
 
     python crew.py setup --owner ANN --title "Our game"     once: what the person is called, and the room
-    python crew.py join NAME "what I do"                    an agent comes in: its name, its area
+    python crew.py join NAME "what I do" [--sign 🔧]        an agent comes in: its name, its area; its face on the page is drawn from the name, the sign is a small one beside it
     python crew.py say NAME "text"                          a line from NAME (text "-": from standard input); prints what NAME hasn't read yet
     python crew.py read NAME                                only what NAME hasn't read yet
     python crew.py wait NAME [--lead] [--seconds N]         sits till a line concerns NAME (the owner speaks, NAME is asked), then prints all that's unread
@@ -162,12 +162,14 @@ class Room:
             raise Stop(f'{name} is the owner here, and writes on the page. Take a name of your own.')
         return name
 
-    def join(self, name, does):
+    def join(self, name, does, sign=None):
         name = self.not_owner(name)
+        if sign and (len(sign) > 12 or any(c.isalnum() or c.isspace() or c < '\x7f' for c in sign) or plain(sign) != sign):
+            raise Stop('a sign is one emoji')
 
         def put(a):
             was = a['crew'].get(name, {})
-            a['crew'][name] = {'does': short(does, 80), 'colour': was.get('colour') or COLOURS[len(a['crew']) % len(COLOURS)]}
+            a['crew'][name] = {'does': short(does, 80), 'colour': was.get('colour') or COLOURS[len(a['crew']) % len(COLOURS)], 'sign': was.get('sign', '') if sign is None else sign}
         self.change(put)
 
     # ---- the chat
@@ -303,8 +305,10 @@ header button{padding:7px 14px;background:#343a3f;color:#cfd2d0;font-weight:600}
 #turns{padding:6px 16px;background:#20242a;color:#a9afb2;font-size:14px}#turns:empty{display:none}
 #turns.paused{background:#5a2f22;color:#ffe2d2}
 #log{flex:1;overflow:auto;padding:14px 16px}
-.m{display:grid;grid-template-columns:40px minmax(0,760px);column-gap:12px;margin:0 0 18px}
-.face{width:40px;height:40px;border-radius:50%;background:var(--c);color:#15181a;font-weight:800;font-size:18px;display:flex;align-items:center;justify-content:center}
+.m{display:grid;grid-template-columns:44px minmax(0,760px);column-gap:12px;margin:0 0 18px}
+.face{position:relative;width:44px;height:44px}.face svg{display:block;border-radius:50%;background:color-mix(in srgb,var(--c) 26%,#1b1e21)}
+.face .h{fill:var(--c)}.face .s{fill:color-mix(in srgb,var(--c) 62%,#1b1e21)}.face .d{fill:#15181a}.face .w{fill:#fff}.face .l,.face .t{fill:none;stroke:#15181a;stroke-width:2;stroke-linecap:round}.face .t{stroke:var(--c)}
+.face span{position:absolute;right:-5px;bottom:-4px;width:20px;height:20px;border-radius:50%;background:#1b1e21;font-size:12px;line-height:20px;text-align:center}
 .who{font-weight:800;font-size:17px;color:var(--c)}.who small{font-weight:400;font-size:13px;color:#8d9396;margin-left:8px}
 .text{white-space:pre-wrap;overflow-wrap:anywhere}
 .text.cut{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
@@ -312,7 +316,7 @@ header button{padding:7px 14px;background:#343a3f;color:#cfd2d0;font-weight:600}
 .text i{font-style:normal;font-weight:700;color:var(--n)}
 .m.me .body{background:#24302a;border-radius:8px;padding:6px 12px 8px;margin-top:-6px}
 .m.you .body{border-left:3px solid #7fe08f;padding-left:12px}
-.rest{margin:0 0 18px 52px;background:none;padding:0;color:#8d9396;font-weight:400;font-size:14px;display:block;text-align:left}
+.rest{margin:0 0 18px 56px;background:none;padding:0;color:#8d9396;font-weight:400;font-size:14px;display:block;text-align:left}
 #bad{padding:8px 16px;background:#5a2f22;color:#ffe2d2}#bad:empty{display:none}
 form{display:flex;gap:8px;padding:10px 16px;background:#24282c}
 textarea{flex:1;resize:none;height:44px;background:#15181a;color:inherit;border:1px solid #3a4045;border-radius:6px;padding:8px;font:inherit}
@@ -326,10 +330,23 @@ let room={owner:'Owner',crew:{},turns:{},paused:null},n=0,all=[],view=localStora
 const el=(k,c,x)=>{const e=document.createElement(k);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
 const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')
 const colour=w=>w===room.owner?'#7fe08f':(room.crew[w]||{}).colour||'#9aa0a3', does=w=>(room.crew[w]||{}).does||''
+// a face for each name, drawn here from the name: the same one every time, nothing to fetch. The owner is the person among the robots
+const TOP=['<path class="t" d="M20 12V6"/><circle class="h" cx="20" cy="5.5" r="2.4"/>','<path class="t" d="M14 13l-3-6M26 13l3-6"/><circle class="h" cx="11" cy="7" r="2"/><circle class="h" cx="29" cy="7" r="2"/>',
+'<rect class="s" x="3.5" y="17" width="33" height="8" rx="2"/>','<path class="s" d="M14 14a6 7 0 0 1 12 0z"/>','<path class="s" d="M10 14l3-8 5 7zM30 14l-3-8-5 7z"/>'],
+HEAD=['<rect class="h" x="8" y="12" width="24" height="21" rx="4"/>','<circle class="h" cx="20" cy="22.5" r="12"/>','<rect class="h" x="6.5" y="13" width="27" height="19" rx="9"/>','<path class="h" d="M12 12h16q2 0 2.3 2l2.7 16q.3 3-3 3H10q-3.3 0-3-3l2.7-16q.3-2 2.3-2z"/>'],
+EYES=['<circle class="d" cx="15" cy="20" r="2.6"/><circle class="d" cx="25" cy="20" r="2.6"/>','<rect class="d" x="12" y="17" width="5.5" height="5.5" rx="1"/><rect class="d" x="22.5" y="17" width="5.5" height="5.5" rx="1"/><rect class="w" x="14.5" y="18" width="2" height="2"/><rect class="w" x="25" y="18" width="2" height="2"/>',
+'<rect class="d" x="10.5" y="16.5" width="19" height="7" rx="3.5"/><circle class="h" cx="16" cy="20" r="1.7"/><circle class="h" cx="24" cy="20" r="1.7"/>','<circle class="w" cx="20" cy="19.5" r="5"/><circle class="d" cx="20" cy="19.5" r="2.5"/>',
+'<circle class="w" cx="14.8" cy="20" r="3.8"/><circle class="w" cx="25.2" cy="20" r="3.8"/><circle class="d" cx="15.5" cy="20.3" r="1.8"/><circle class="d" cx="24.5" cy="20.3" r="1.8"/>','<path class="l" d="M12.5 20.500q2.5-3 5 0M22.5 20.500q2.5-3 5 0"/>'],
+MOUTH=['<path class="l" d="M15.5 27q4.5 3.5 9 0"/>','<rect class="d" x="14" y="26" width="12" height="4" rx="1"/><path class="t" style="stroke-width:1" d="M17 26v4M20 26v4M23 26v4"/>','<path class="l" d="M16.5 28h7"/>','<ellipse class="d" cx="20" cy="28" rx="2.8" ry="2.2"/>','<path class="l" d="M16 28.500q4 .5 7.5-2"/>'],
+PERSON='<path class="s" d="M5 42c0-16 30-16 30 0z"/><circle class="h" cx="20" cy="18" r="9.5"/><path class="d" d="M10 18C8.5 5 31.5 4 30 18c-1.5-4.5-4-6-7-6.5-4 2.5-10 1.5-13 6.500z"/><circle class="d" cx="16.5" cy="18.5" r="1.4"/><circle class="d" cx="23.5" cy="18.5" r="1.4"/><path class="l" style="stroke-width:1.5" d="M16.5 22.500q3.5 2.5 7 0"/>'
+function face(w){const f=el('div','face');let h=2166136261;for(const c of w)h=Math.imul(h^c.codePointAt(0),16777619)>>>0
+const one=a=>{const x=a[h%a.length];h=Math.floor(h/a.length);return x};f.setAttribute('aria-hidden','true')
+f.innerHTML='<svg viewBox="0 0 40 40">'+(w===room.owner?PERSON:one(TOP)+one(HEAD)+one(EYES)+one(MOUTH))+'</svg>'         // (only what's written above: never a name or a text)
+const s=w!==room.owner&&(room.crew[w]||{}).sign;if(s)f.append(el('span','',s));return f}
 // the owner's own lines, and those that speak to them
 const toYou=e=>new RegExp('(^|[.!?;\\n]\\s*)'+esc(room.owner)+'\\s*[:,]').test(e.text)
 function words(box,text){let at=0;for(const m of text.matchAll(names)){box.append(text.slice(at,m.index));const w=el('i','',m[0]);w.style.setProperty('--n',colour(m[0]));box.append(w);at=m.index+m[0].length}box.append(text.slice(at))}
-function line(e){const mine=e.who===room.owner,d=el('div','m'+(mine?' me':toYou(e)?' you':''));d.style.setProperty('--c',colour(e.who));d.append(el('div','face',e.who[0]))
+function line(e){const mine=e.who===room.owner,d=el('div','m'+(mine?' me':toYou(e)?' you':''));d.style.setProperty('--c',colour(e.who));d.append(face(e.who))
 const b=el('div','body'),h=el('div','who',e.who);h.append(el('small','',[does(e.who),new Date(e.t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})].filter(Boolean).join(' · ')))
 const p=el('div','text');words(p,e.text);b.append(h,p);d.append(b)
 if(e.text.length>330||e.text.split('\n').length>4){const m=el('button','more'),set=()=>{p.classList.toggle('cut',!open.has(e.n));m.textContent=open.has(e.n)?'Less':'Read on'};m.onclick=()=>{open.has(e.n)?open.delete(e.n):open.add(e.n);set()};set();b.append(m)}
@@ -468,7 +485,7 @@ def main(argv=None):
         for f, kw in flags.items():
             p.add_argument('--' + f, **kw)
     add('setup', owner={}, title={})
-    add('join', 'name', 'does')
+    add('join', 'name', 'does', sign={'help': 'one emoji'})
     add('say', 'name', 'text')
     add('read', 'name')
     add('wait', 'name', lead={'action': 'store_true'}, seconds={'type': float, 'default': 3600})
@@ -503,7 +520,7 @@ def main(argv=None):
             room.change(put)
             print(f"{room.about()['title']}, {room.about()['owner']}'s: {room.dir}")
         elif a.do == 'join':
-            room.join(a.name, a.does)
+            room.join(a.name, a.does, a.sign)
             told(room.unread(a.name))
         elif a.do == 'say':
             room.say(a.name, sys.stdin.read() if a.text == '-' else a.text)

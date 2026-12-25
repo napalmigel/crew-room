@@ -99,6 +99,16 @@ class Chat(Case):
         self.room.say('Ann', 'x')
         self.assertEqual(self.room.dir.stat().st_mode & 0o777, 0o700)
 
+    def test_a_sign_is_one_emoji_and_stays(self):
+        for sign in ('ab', '<b>', '7', ' ', '🔧' * 20, '\u202e'):
+            with self.assertRaises(crew.Stop, msg=repr(sign)):
+                self.room.join('Ann', 'cars', sign)
+        self.assertEqual(run(self.room.dir, 'join', 'Ann', 'cars', '--sign', '👩\u200d🔧').returncode, 0)
+        self.room.join('Ann', 'cars and parts')
+        self.assertEqual({k: self.room.about()['crew']['Ann'][k] for k in ('does', 'sign')}, {'does': 'cars and parts', 'sign': '👩\u200d🔧'})
+        self.room.join('Ann', 'cars', '')
+        self.assertEqual(self.room.about()['crew']['Ann']['sign'], '')
+
     def test_a_long_line_is_refused_not_cut(self):
         with self.assertRaises(crew.Stop):
             self.room.say('Ann', 'x' * (crew.TEXT_MOST + 1))
