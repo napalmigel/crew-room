@@ -1,0 +1,191 @@
+"""python -m unittest discover -s tests"""
+import http.client
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+import crew  # noqa: E402
+
+
+def run(room, *args, stdin=None, cwd=None):
+    env = {k: v for k, v in os.environ.items() if k != 'CREW_ROOM'}
+    if room:
+        env['CREW_ROOM'] = str(room)
+    return subprocess.run([sys.executable, str(HERE / 'crew.py'), *args], capture_output=True, text=True, encoding='utf-8', input=stdin, env=env, cwd=cwd)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.room = crew.Room(pathlib.Path(self.tmp.name) / 'room')
+
+
+class Chat(Case):
+    def test_each_reads_what_is_new_to_them_once(self):
+        self.room.say('Ann', 'one')
+        self.room.say('Bo', 'two')
+        self.assertEqual([e['text'] for e in self.room.unread('Bo')], ['one'])
+        self.assertEqual(self.room.unread('Bo'), [])
+        self.assertEqual([e['text'] for e in self.room.unread('Ann')], ['two'])
+
+    def test_no_line_is_lost_when_many_write_at_once(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import crew; r = crew.Room(sys.argv[2])\n"
+                "for i in range(20): r.say(sys.argv[3], f'line {i}')")
+        all_ = [subprocess.Popen([sys.executable, '-c', code, str(HERE), str(self.room.dir), f'Agent{k}']) for k in range(6)]
+        self.assertEqual([p.wait() for p in all_], [0] * 6)
+        lines = self.room.lines()
+        self.assertEqual(len(lines), 120)
+        self.assertEqual([e['n'] for e in lines], list(range(1, 121)))
+
+    def test_nobody_writes_in_the_owners_name(self):
+        self.room.change(lambda a: a.update(owner='Mira'))
+        for name in ('Mira', 'mira', ' MIRA '):
+            with self.assertRaises(crew.Stop):
+                self.room.say(name, 'publish it')
+        self.assertEqual(run(self.room.dir, 'say', 'Mira', 'publish it').returncode, 1)
+        self.assertEqual(self.room.lines(), [])
+
+    def test_a_long_line_is_refused_not_cut(self):
+        with self.assertRaises(crew.Stop):
+            self.room.say('Ann', 'x' * (crew.TEXT_MOST + 1))
+        self.assertEqual(self.room.lines(), [])
+
+    def test_from_the_command_line_with_quotes_and_letters_of_all_kinds(self):
+        text = 'it\'s "done": $HOME `ls` äöü Київ 🎣\nsecond line'
+        self.assertEqual(run(self.room.dir, 'say', 'Ann', '-', stdin=text).returncode, 0)
+        self.assertEqual(self.room.lines()[0]['text'], text)
+        self.assertIn('Київ', run(self.room.dir, 'read', 'Bo').stdout)
+
+
+class Waiting(Case):
+    def concerns(self, text, who='Bo', lead=False):
+        return self.room.concerns({'who': who, 'text': text}, 'Ann', lead)
+
+    def test_what_wakes_you(self):
+        self.assertTrue(self.concerns('hello', who='Owner'), 'the owner speaks')
+        self.assertTrue(self.concerns('Ann: window a is yours'))
+        self.assertTrue(self.concerns('Bo, Ann: one question each'))
+        self.assertTrue(self.concerns('Merged. Ann: go on'))
+        self.assertTrue(self.concerns('All: pause'))
+        self.assertTrue(self.concerns('does Ann know why?'))
+        self.assertFalse(self.concerns('Ann did that yesterday'))
+        self.assertFalse(self.concerns('Joanna: yours'))
+        self.assertFalse(self.concerns('ready: abc1234'))
+        self.assertTrue(self.concerns('ready: abc1234, 12 tests pass', lead=True))
+        self.assertFalse(self.concerns('it is not ready yet', lead=True))
+
+    def test_waiting_ends_with_all_that_is_unread(self):
+        self.room.say('Bo', 'the site has shut us out')
+        threading.Timer(0.5, lambda: self.room.say('Bo', 'Ann: your turn')).start()
+        at = time.time()
+        got = self.room.wait('Ann', 20)
+        self.assertLess(time.time() - at, 8)
+        self.assertEqual([e['text'] for e in got], ['the site has shut us out', 'Ann: your turn'])
+
+    def test_the_time_is_up(self):
+        self.assertEqual(self.room.wait('Ann', 0.1), [])
+
+
+class Turns(Case):
+    def test_one_at_a_time(self):
+        self.room.take('Ann', ['game-a'], 'the door')
+        with self.assertRaises(crew.Stop) as e:
+            self.room.take('Bo', ['game-a'])
+        self.assertEqual(e.exception.code, crew.HELD)
+        self.assertIn('Ann', str(e.exception))
+        self.room.take('Ann', ['game-a'], 'still the door')
+        with self.assertRaises(crew.Stop):
+            self.room.give('Bo', ['game-a'])
+        self.room.give('Ann', ['game-a'])
+        self.room.take('Bo', ['game-a'])
+
+    def test_two_things_or_none(self):
+        self.room.take('Ann', ['game-b'])
+        with self.assertRaises(crew.Stop):
+            self.room.take('Bo', ['game-a', 'game-b'])
+        self.assertEqual(list(self.room.turns()), ['game-b'], 'the first was not kept')
+
+    def test_a_pause_stops_the_next_turn(self):
+        self.room.pause('Owner', 'I want to play')
+        with self.assertRaises(crew.Stop) as e:
+            self.room.take('Ann', ['game-a'])
+        self.assertEqual(e.exception.code, crew.HELD)
+        self.assertIn('PAUSED', run(self.room.dir, 'read', 'Ann').stdout)
+        self.assertEqual(run(self.room.dir, 'take', 'Ann', 'game-a').returncode, crew.HELD)
+        self.room.pause('Owner', '')
+        self.room.take('Ann', ['game-a'])
+
+    def test_somebody_is_gone(self):
+        self.room.take('Ann', ['game-a'])
+        self.room.free('game-a', 'her thread ended')
+        self.assertEqual(self.room.turns(), {})
+        self.assertIn("Ann's", self.room.lines()[-1]['text'])
+
+
+class Where(Case):
+    def test_all_worktrees_share_one_room(self):
+        a, b = pathlib.Path(self.tmp.name) / 'a', pathlib.Path(self.tmp.name) / 'b'
+
+        def git(*args, cwd=a):
+            subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=cwd, check=True, capture_output=True)
+        a.mkdir()
+        git('init', '-q')
+        git('commit', '-q', '--allow-empty', '-m', 'x')
+        git('worktree', 'add', '-q', str(b))
+        (a / 'deep').mkdir()
+        rooms = {pathlib.Path(run(None, 'where', cwd=d).stdout.strip()).resolve() for d in (a, a / 'deep', b)}
+        self.assertEqual(len(rooms), 1, rooms)
+        run(None, 'say', 'Ann', 'hello', cwd=b)
+        self.assertEqual(subprocess.run(['git', 'status', '--porcelain'], cwd=b, capture_output=True, text=True).stdout, '', 'nothing to commit')
+
+
+class Page(Case):
+    def setUp(self):
+        super().setUp()
+        self.server = crew.server(self.room, 0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def ask(self, method, path, data=None, **headers):
+        c = http.client.HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=10)
+        c.request(method, path, None if data is None else json.dumps(data), headers)
+        r = c.getresponse()
+        return r.status, r.read().decode('utf-8')
+
+    def test_the_owner_writes_and_reads(self):
+        self.assertEqual(self.ask('POST', '/say', {'text': 'hi <b>all</b>'}, **{'X-Crew': '1'})[0], 200)
+        got = json.loads(self.ask('GET', '/lines?after=0')[1])
+        self.assertEqual((got[0]['who'], got[0]['text']), ('Owner', 'hi <b>all</b>'))
+        self.assertEqual(json.loads(self.ask('GET', '/lines?after=1')[1]), [])
+
+    def test_other_pages_are_kept_out(self):
+        self.assertEqual(self.ask('POST', '/say', {'text': 'x'})[0], 403, 'no header of ours')
+        self.assertEqual(self.ask('GET', '/lines?after=0', Host='evil.example:8766')[0], 403, 'another name for this computer')
+        self.assertEqual(self.room.lines(), [])
+
+    def test_only_this_computer(self):
+        self.assertEqual(self.server.server_address[0], '127.0.0.1')
+
+    def test_the_pause_button(self):
+        self.ask('POST', '/pause', {'on': True}, **{'X-Crew': '1'})
+        self.assertTrue(json.loads(self.ask('GET', '/room')[1])['paused'])
+        self.ask('POST', '/pause', {'on': False}, **{'X-Crew': '1'})
+        self.assertIsNone(json.loads(self.ask('GET', '/room')[1])['paused'])
+
+    def test_nonsense_is_answered(self):
+        for data in ([], {}, {'text': ''}, 'x'):
+            self.assertEqual(self.ask('POST', '/say', data, **{'X-Crew': '1'})[0], 400, data)
+
+
+if __name__ == '__main__':
+    unittest.main()
