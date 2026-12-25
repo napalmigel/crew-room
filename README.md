@@ -85,4 +85,4 @@ The page listens on your computer only, loads nothing from elsewhere, and lets n
 
 [Rod Trip](https://github.com/napalmigel/rod-trip), a fishing and road-trip mod for BeamNG.drive, built by one person and up to six agents. The room there is this one's older brother.
 
-[MIT](LICENSE). Tests: `python -m unittest discover -s tests`.
+[MIT](LICENSE). Tests: `python -m unittest discover -s tests`, run on Windows and Linux. A Mac should do as well; nobody has tried yet.
