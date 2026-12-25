@@ -4,6 +4,7 @@
     python crew.py setup --owner ANN --title "Our game"     once: what the person is called, and the room
     python crew.py join NAME "what I do" [--sign 🔧]        an agent comes in: its name, its area; its face on the page is drawn from the name, the sign is a small one beside it
     python crew.py say NAME "text"                          a line from NAME (text "-": from standard input); prints what NAME hasn't read yet
+    python crew.py say NAME "text" --picture FILE           the same with a picture (more of them: --picture again). Who reads the line is told where it lies
     python crew.py read NAME                                only what NAME hasn't read yet
     python crew.py wait NAME [--lead] [--seconds N]         sits till a line concerns NAME (the owner speaks, NAME is asked), then prints all that's unread
     python crew.py tail [N]                                 the last N lines (20)
@@ -41,6 +42,8 @@ import unicodedata
 
 PORT = 8766
 NAME_MOST, TEXT_MOST, BODY_MOST = 24, 4000, 1_000_000
+PICTURE_MOST, PICTURES_MOST = 20_000_000, 8                 # bytes in one, and how many in one line
+PICTURE = re.compile(r'[0-9a-f]{24}\.(png|jpg|gif|webp)')    # what they're called here: by what's in them
 COLOURS = ['#f0a04b', '#5cb8f0', '#e6d25a', '#f07c6a', '#b79cf2', '#4fd0b5', '#e88bb8', '#a8c86a']
 HELD = 3                        # the exit code when it isn't your turn: scripts can stop on it
 
@@ -87,6 +90,16 @@ def plain(text):
 
 def short(text, most):
     return ' '.join(plain(text).split())[:most]
+
+
+def kind(data):
+    """What picture is this? By its first bytes, not by its name. (No SVG: that's a page with scripts)"""
+    for ext, begins in (('png', b'\x89PNG\r\n\x1a\n'), ('jpg', b'\xff\xd8\xff'), ('gif', b'GIF8')):
+        if data.startswith(begins):
+            return ext
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'webp'
+    raise Stop('not a picture I know: PNG, JPEG, GIF or WebP')
 
 
 def same(a, b):
@@ -182,17 +195,55 @@ class Room:
                     out.append({**json.loads(s), 'n': i + 1})
         return out
 
-    def put(self, name, text):
-        text = plain(text)
-        if not text:
+    def put(self, name, text, pictures=()):
+        text, pictures = plain(text), list(dict.fromkeys(pictures))
+        if not text and not pictures:
             raise Stop('nothing to say')
+        if len(pictures) > PICTURES_MOST:
+            raise Stop(f'{len(pictures)} pictures, {PICTURES_MOST} at most in one line')
+        if not all(self.picture(p) for p in pictures):
+            raise Stop('that picture is not here')
         if len(text) > TEXT_MOST:
             raise Stop(f'{len(text)} characters, {TEXT_MOST} at most: put it into a file and say where it is')
         with self.lock(), open(self.log, 'a', encoding='utf-8', newline='\n') as f:
-            f.write(json.dumps({'t': round(time.time(), 1), 'who': name, 'text': text}, ensure_ascii=False) + '\n')
+            f.write(json.dumps({'t': round(time.time(), 1), 'who': name, 'text': text, **({'pictures': pictures} if pictures else {})}, ensure_ascii=False) + '\n')
 
-    def say(self, name, text):
-        self.put(self.not_owner(name), text)
+    def say(self, name, text, files=()):
+        name = self.not_owner(name)
+        self.put(name, text, [self.keep_file(f) for f in files])
+
+    def picture(self, name):
+        """Where a picture lies, if there is one of that name."""
+        path = self.dir / 'pictures' / name if PICTURE.fullmatch(name) else None
+        return path if path and path.is_file() else None
+
+    def keep(self, data):
+        """A copy of a picture for the room; its name comes from what's in it, so the same one lies here once."""
+        if len(data) > PICTURE_MOST:
+            raise Stop(f'{len(data) / 1e6:.0f} MB, {PICTURE_MOST // 1_000_000} at most for a picture')
+        name = f'{hashlib.sha256(data).hexdigest()[:24]}.{kind(data)}'
+        if not self.picture(name):
+            self.make()
+            path = self.dir / 'pictures' / name
+            path.parent.mkdir(exist_ok=True)
+            new = path.with_suffix('.' + secrets.token_hex(6))
+            new.write_bytes(data)
+            os.replace(new, path)
+        return name
+
+    def keep_file(self, file):
+        try:
+            with open(file, 'rb') as f:
+                return self.keep(f.read(PICTURE_MOST + 1))
+        except OSError as e:
+            raise Stop(f'no picture there: {file} ({e.strerror})') from e
+
+    def show(self, e):
+        text = e['text'].replace('\n', '\n        ')               # (set in, so that nobody's second line looks like a line of somebody else)
+        for p in e.get('pictures', []):
+            path = self.picture(p)
+            text += f"\n        picture: {path.resolve() if path else 'gone'}"
+        return f"[{clock(e['t'])}] {e['who']}: {text}"
 
     def mark(self, name):
         return self.dir / f'read-{clean(name).replace(" ", "_")}.txt'
@@ -287,11 +338,6 @@ class Room:
         self.put(by, f'All: PAUSE. {why}. Shut what runs, take nothing, no script that waits for a turn.' if why else 'All: the pause is over, go on.')
 
 
-def show(e):
-    text = e['text'].replace('\n', '\n        ')               # (set in, so that nobody's second line looks like a line of somebody else)
-    return f"[{clock(e['t'])}] {e['who']}: {text}"
-
-
 # ------------------------------------------------------------------------------------------
 # the page for the owner
 
@@ -317,13 +363,21 @@ header button{padding:7px 14px;background:#343a3f;color:#cfd2d0;font-weight:600}
 .m.me .body{background:#24302a;border-radius:8px;padding:6px 12px 8px;margin-top:-6px}
 .m.you .body{border-left:3px solid #7fe08f;padding-left:12px}
 .rest{margin:0 0 18px 56px;background:none;padding:0;color:#8d9396;font-weight:400;font-size:14px;display:block;text-align:left}
+.pics{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.pic{height:180px;min-width:80px;max-width:100%;padding:0;border-radius:8px;overflow:hidden;background:#15181a;color:#8d9396;font-weight:400;font-size:14px;cursor:zoom-in}.pic:disabled{height:auto;padding:4px 12px;cursor:default}
+.pic img{display:block;height:100%;max-width:100%;object-fit:contain}.pic img:not([src]){visibility:hidden}
+#tray{display:flex;flex-wrap:wrap;gap:10px;padding:10px 16px 0;background:#24282c}#tray:empty{display:none}
+#tray div{position:relative}#tray img{display:block;height:72px;max-width:160px;object-fit:cover;border-radius:6px}
+#tray button{position:absolute;top:-6px;right:-6px;width:24px;height:24px;padding:0;border-radius:50%;background:#1b1e21;line-height:22px}
+#big{padding:0;border:0;background:none;max-width:none;max-height:none;cursor:zoom-out}#big::backdrop{background:#000c}#big img{display:block;max-width:96vw;max-height:94vh}
+body.drop::after{content:'Drop it here';position:fixed;inset:10px;border:3px dashed #7fe08f;border-radius:12px;background:#15181ae0;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;pointer-events:none}
 #bad{padding:8px 16px;background:#5a2f22;color:#ffe2d2}#bad:empty{display:none}
 form{display:flex;gap:8px;padding:10px 16px;background:#24282c}
 textarea{flex:1;resize:none;height:44px;background:#15181a;color:inherit;border:1px solid #3a4045;border-radius:6px;padding:8px;font:inherit}
 </style>
 <header><b id="title">Crew room</b><button data-v="you">For you</button><button data-v="all">Everything</button><button id="pause">Pause the crew</button></header>
-<div id="turns"></div><div id="log"></div><div id="bad" role="alert"></div>
-<form id="f"><textarea id="t" autofocus placeholder="Write to everybody (Enter sends, Shift+Enter: a new line)"></textarea><button>Send</button></form>
+<div id="turns"></div><div id="log"></div><div id="bad" role="alert"></div><div id="tray"></div><dialog id="big"><img alt=""></dialog>
+<form id="f"><textarea id="t" autofocus placeholder="Write to everybody, drop or paste pictures (Enter sends, Shift+Enter: a new line)"></textarea><button>Send</button></form>
 <script>
 const $=id=>document.getElementById(id),log=$('log'),t=$('t'),open=new Set()
 let room={owner:'Owner',crew:{},turns:{},paused:null},n=0,all=[],view=localStorage.crewView||'you',names=null
@@ -348,9 +402,31 @@ const toYou=e=>new RegExp('(^|[.!?;\\n]\\s*)'+esc(room.owner)+'\\s*[:,]').test(e
 function words(box,text){let at=0;for(const m of text.matchAll(names)){box.append(text.slice(at,m.index));const w=el('i','',m[0]);w.style.setProperty('--n',colour(m[0]));box.append(w);at=m.index+m[0].length}box.append(text.slice(at))}
 function line(e){const mine=e.who===room.owner,d=el('div','m'+(mine?' me':toYou(e)?' you':''));d.style.setProperty('--c',colour(e.who));d.append(face(e.who))
 const b=el('div','body'),h=el('div','who',e.who);h.append(el('small','',[does(e.who),new Date(e.t*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})].filter(Boolean).join(' · ')))
-const p=el('div','text');words(p,e.text);b.append(h,p);d.append(b)
+const p=el('div','text');words(p,e.text);b.append(h);if(e.text)b.append(p);d.append(b)
 if(e.text.length>330||e.text.split('\n').length>4){const m=el('button','more'),set=()=>{p.classList.toggle('cut',!open.has(e.n));m.textContent=open.has(e.n)?'Less':'Read on'};m.onclick=()=>{open.has(e.n)?open.delete(e.n):open.add(e.n);set()};set();b.append(m)}
+if(e.pictures){const box=el('div','pics');box.append(...e.pictures.map(name=>pic(e,name)));b.append(box)}
 return d}
+// the pictures of the lines: each is fetched once, when it comes into sight, and its element is kept, so nothing flickers when a new line comes
+const shown=new Map(),big=$('big'),sight=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting)load(e.target)},{root:log,rootMargin:'400px'})
+function pic(e,name){const k=e.n+'/'+name;if(!shown.has(k)){const b=el('button','pic'),i=el('img');b.type='button';b.dataset.name=name;i.alt='Picture from '+e.who;b.append(i)
+b.onclick=()=>{if(i.src){big.firstChild.src=i.src;big.firstChild.alt=i.alt;big.showModal()}};shown.set(k,b);sight.observe(b)}return shown.get(k)}
+async function load(b){sight.unobserve(b);try{const r=await fetch('/picture/'+b.dataset.name,{headers:{'X-Crew':'1','X-Crew-Key':key}})
+if(r.ok)b.firstChild.src=URL.createObjectURL(await r.blob());else if(r.status===404){b.textContent='(this picture is gone)';b.disabled=true}else throw 0}catch(e){setTimeout(()=>sight.observe(b),3000)}}
+big.onclick=()=>big.close()
+// the pictures that wait to be sent
+let tray=[]
+function drawTray(){$('tray').replaceChildren(...tray.map(p=>{const d=el('div'),i=el('img'),x=el('button','','×');i.src=p.url;i.alt=p.file.name;x.type='button';x.setAttribute('aria-label','Take out '+p.file.name)
+x.onclick=()=>{notSent='';tell();drop([p]);t.focus()};d.append(i,x);return d}))}
+function drop(ps){for(const p of ps)URL.revokeObjectURL(p.url);tray=tray.filter(p=>!ps.includes(p));drawTray()}
+function hold(files){notSent='';for(const f of files){if(!['image/png','image/jpeg','image/gif','image/webp'].includes(f.type))notSent=f.name+" isn't a picture the room knows: PNG, JPEG, GIF or WebP."
+else if(f.size>PICTURE_MOST)notSent=f.name+' is too big: '+Math.ceil(f.size/1e6)+' MB, '+PICTURE_MOST/1e6+' at most.'
+else if(tray.length>=PICTURES_MOST)notSent='PICTURES_MOST pictures at most in one message.'
+else tray.push({file:f,url:URL.createObjectURL(f)})}tell();drawTray();t.focus()}
+const files=e=>e.dataTransfer&&e.dataTransfer.types.includes('Files'),over=on=>document.body.classList.toggle('drop',on)
+addEventListener('dragover',e=>{if(files(e)){e.preventDefault();e.dataTransfer.dropEffect='copy';over(true)}})
+addEventListener('dragleave',e=>{if(!e.relatedTarget)over(false)})
+addEventListener('drop',e=>{over(false);if(files(e)){e.preventDefault();hold(e.dataTransfer.files)}})
+addEventListener('paste',e=>{const c=e.clipboardData;if(c.files.length&&!c.types.includes('text/plain')){e.preventDefault();hold(c.files)}})       // (a table's cells come as text and as a picture: the text is meant)
 function draw(){const down=log.scrollHeight-log.scrollTop-log.clientHeight<120;log.textContent='';let rest=[]
 names=new RegExp('(?<![\\w])('+[room.owner,...Object.keys(room.crew)].sort((a,b)=>b.length-a.length).map(esc).join('|')+')(?![\\w])','g')
 const flush=()=>{if(!rest.length)return;const r=rest,b=el('button','rest',(r.length===1?'1 message':r.length+' messages')+' among the crew ('+[...new Set(r.map(e=>e.who))].join(', ')+')');b.onclick=()=>b.replaceWith(...r.map(line));log.append(b);rest=[]}
@@ -366,24 +442,26 @@ const GONE="The room doesn't answer. Is \"crew.py serve\" still running?"
 let key='';const kept=k=>{try{if(k)localStorage.crewKey=k;return localStorage.crewKey||''}catch(e){return k||''}}
 const takeKey=()=>{key=kept(location.hash.slice(1));if(location.hash)history.replaceState(null,'','/')};takeKey();addEventListener('hashchange',()=>{takeKey();pull()})
 async function ask(to,opt={}){let r;try{r=await fetch(to,{...opt,headers:{...opt.headers,'X-Crew-Key':key}})}catch(e){throw Error(GONE)}if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||GONE);return r.json()}
-async function post(to,data){try{await ask(to,{method:'POST',headers:{'Content-Type':'application/json','X-Crew':'1'},body:JSON.stringify(data)});notSent=''}catch(e){notSent='Not sent. '+e.message}tell();return !notSent}
+async function post(to,data){let r=null;try{r=await ask(to,{method:'POST',headers:{'X-Crew':'1'},body:data instanceof Blob?data:JSON.stringify(data)});notSent=''}catch(e){notSent='Not sent: '+e.message}tell();return r}
 async function pull(){try{const was=JSON.stringify([room.owner,room.crew]);room=await ask('/room');head()
 const r=(await ask('/lines?after='+n)).filter(e=>e.n>n);if(r.length){all.push(...r);n=r[r.length-1].n}       // (two pulls at once bring the same lines)
 if(r.length||was!==JSON.stringify([room.owner,room.crew]))draw();gone=''}catch(e){gone=e.message}tell()}
-async function send(){const text=t.value.trim();if(!text||t.readOnly)return;t.readOnly=true;const ok=await post('/say',{text});t.readOnly=false
-if(ok){t.value='';await pull();log.scrollTop=log.scrollHeight}}
+async function send(){const text=t.value.trim(),mine=[...tray];if(!text&&!mine.length||t.readOnly)return;t.readOnly=true;let ok=true;const pictures=[]
+for(const p of mine){const r=ok&&await post('/picture',p.file);if(r)pictures.push(r.name);else ok=false}
+ok=ok&&await post('/say',{text,pictures});t.readOnly=false
+if(ok){t.value='';drop(mine);await pull();log.scrollTop=log.scrollHeight}}
 document.querySelectorAll('header [data-v]').forEach(b=>b.onclick=()=>{view=localStorage.crewView=b.dataset.v;draw();log.scrollTop=log.scrollHeight})
 $('pause').onclick=async()=>{await post('/pause',{on:!room.paused});await pull()}
 $('f').onsubmit=e=>{e.preventDefault();send()};t.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}
 pull().then(()=>{log.scrollTop=log.scrollHeight});setInterval(pull,1500)
-</script>'''
+</script>'''.replace('PICTURES_MOST', str(PICTURES_MOST)).replace('PICTURE_MOST', str(PICTURE_MOST))
 
 
 def only_ours():
     """What the browser may run on the page: this script. Nothing from elsewhere is loaded, nothing is sent elsewhere."""
     script = PAGE.partition('<script>')[2].partition('</script>')[0]
     mark = base64.b64encode(hashlib.sha256(script.encode('utf-8')).digest()).decode()
-    return f"default-src 'none'; script-src 'sha256-{mark}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    return f"default-src 'none'; script-src 'sha256-{mark}'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 
 def handler(room, key=''):
@@ -393,9 +471,9 @@ def handler(room, key=''):
         timeout = 30                                   # (seconds: nobody keeps a line open for nothing)
 
         def answer(self, code, body, kind='application/json'):
-            data = body.encode('utf-8')
+            data = body if isinstance(body, bytes) else body.encode('utf-8')
             self.send_response(code)
-            self.send_header('Content-Type', kind + '; charset=utf-8')
+            self.send_header('Content-Type', kind if data is body else kind + '; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('X-Content-Type-Options', 'nosniff')
@@ -427,6 +505,10 @@ def handler(room, key=''):
                 return self.answer(200, json.dumps({**room.about(), 'turns': room.turns()}, ensure_ascii=False))
             if path == '/':
                 return self.answer(200, PAGE, 'text/html')
+            if path.startswith('/picture/') and self.headers.get('X-Crew') == '1':      # (the header: no other website shows it as a picture of its own)
+                file = room.picture(path[9:])
+                if file:
+                    return self.answer(200, file.read_bytes(), 'image/' + {'jpg': 'jpeg'}.get(file.suffix[1:], file.suffix[1:]))
             self.answer(404, '{}')
 
         def do_POST(self):
@@ -436,12 +518,17 @@ def handler(room, key=''):
                 return self.no_key()
             try:
                 size = int(self.headers.get('Content-Length', 0))
-                if not 0 < size <= BODY_MOST:
+                if not 0 < size <= (PICTURE_MOST if self.path == '/picture' else BODY_MOST):
                     raise Stop('nothing in it, or far too much')
-                data = json.loads(self.rfile.read(size))
+                body = self.rfile.read(size)
+                if len(body) < size:
+                    raise Stop('it broke off in the middle')
+                if self.path == '/picture':
+                    return self.answer(200, json.dumps({'name': room.keep(body)}))
+                data = json.loads(body)
                 owner = room.about()['owner']
                 if self.path == '/say':
-                    room.put(owner, str(data['text']))
+                    room.put(owner, str(data['text']), data.get('pictures', []))
                 elif self.path == '/pause':
                     room.pause(owner, f'{owner} needs the computer' if data['on'] else '')
                 else:
@@ -486,7 +573,7 @@ def main(argv=None):
             p.add_argument('--' + f, **kw)
     add('setup', owner={}, title={})
     add('join', 'name', 'does', sign={'help': 'one emoji'})
-    add('say', 'name', 'text')
+    add('say', 'name', 'text', picture={'action': 'append', 'default': [], 'metavar': 'FILE'})
     add('read', 'name')
     add('wait', 'name', lead={'action': 'store_true'}, seconds={'type': float, 'default': 3600})
     add('tail', 'count?', kind=int)
@@ -506,7 +593,7 @@ def main(argv=None):
         paused = room.about()['paused']
         if paused:
             print(f"PAUSED by {paused['by']} at {clock(paused['t'])}: {paused['why']}. Take nothing, start nothing.")
-        print('\n'.join(map(show, list_)) or '(nothing new)')
+        print('\n'.join(map(room.show, list_)) or '(nothing new)')
 
     things = [x.strip() for x in getattr(a, 'things', '').split(',') if x.strip()]
     try:
@@ -523,7 +610,7 @@ def main(argv=None):
             room.join(a.name, a.does, a.sign)
             told(room.unread(a.name))
         elif a.do == 'say':
-            room.say(a.name, sys.stdin.read() if a.text == '-' else a.text)
+            room.say(a.name, sys.stdin.read() if a.text == '-' else a.text, a.picture)
             told(room.unread(a.name))
         elif a.do == 'read':
             told(room.unread(room.not_owner(a.name)))

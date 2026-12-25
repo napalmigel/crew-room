@@ -1,6 +1,6 @@
 ready: <commit> on <branch>. The shared branch is in it, <n> tests pass, no error of ours in the log.
 
-<Owner>: <what the player can do now, in one or two sentences, no file names>. Picture: <where>
+<Owner>: <what the player can do now, in one or two sentences, no file names>. One picture of it: `--picture <file>`
 
 SEEN in the game (<map, how>): ...
 BY TESTS ONLY: ...

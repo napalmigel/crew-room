@@ -121,6 +121,46 @@ class Chat(Case):
         self.assertIn('Київ', run(self.room.dir, 'read', 'Bo').stdout)
 
 
+PNG = b'\x89PNG\r\n\x1a\n' + b'what is in it does not matter here'
+
+
+class Pictures(Case):
+    def file(self, name, data=PNG):
+        path = pathlib.Path(self.tmp.name) / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_an_agent_sends_one_and_another_is_told_where_it_lies(self):
+        a, b = self.file('the door.png'), self.file('b.jpg', b'\xff\xd8\xff\xe0 and so on')
+        self.assertEqual(run(self.room.dir, 'say', 'Ann', 'the door shuts', '--picture', a, '--picture', b).returncode, 0)
+        os.unlink(a)                                    # (the room has a copy of its own)
+        out = run(self.room.dir, 'read', 'Bo').stdout.splitlines()
+        self.assertIn('Ann: the door shuts', out[0])
+        self.assertEqual([x.startswith('        picture: ') for x in out[1:]], [True, True], out)
+        self.assertEqual(pathlib.Path(out[1].split('picture: ')[1]).read_bytes(), PNG)
+
+    def test_the_same_one_lies_there_once(self):
+        for name in ('a.png', 'b.png'):
+            self.room.say('Ann', '', [self.file(name)])
+        self.assertEqual(len(list((self.room.dir / 'pictures').iterdir())), 1)
+        self.assertEqual(len(self.room.lines()), 2, 'a picture needs no words')
+
+    def test_what_is_no_picture_is_refused_whatever_its_name(self):
+        for data in (b'', b'<svg onload="x()">', b'<html>', b'RIFF1234WAVE', b'PK\x03\x04'):
+            with self.assertRaises(crew.Stop, msg=data):
+                self.room.say('Ann', 'look', [self.file('x.png', data)])
+        with self.assertRaises(crew.Stop):
+            self.room.say('Ann', 'look', [str(pathlib.Path(self.tmp.name) / 'nowhere.png')])
+        with self.assertRaises(crew.Stop):
+            self.room.say('Ann', 'look', [self.file('big.png', PNG + bytes(crew.PICTURE_MOST))])
+        self.assertEqual(self.room.lines(), [])
+
+    def test_one_that_was_deleted(self):
+        self.room.say('Ann', 'look', [self.file('a.png')])
+        next((self.room.dir / 'pictures').iterdir()).unlink()
+        self.assertIn('picture: gone', run(self.room.dir, 'tail').stdout)
+
+
 class Waiting(Case):
     def concerns(self, text, who='Bo', lead=False):
         return self.room.concerns({'who': who, 'text': text}, 'Ann', lead)
@@ -262,6 +302,33 @@ class Page(Case):
     def test_only_this_computer(self):
         self.assertEqual(self.server.server_address[0], '127.0.0.1')
 
+    def test_the_owner_sends_a_picture(self):
+        def upload(data, **headers):
+            c = http.client.HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=10)
+            c.request('POST', '/picture', data, headers)
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        code, got = upload(PNG, **{'X-Crew': '1'})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.ask('POST', '/say', {'text': '', 'pictures': [got['name']]}, **{'X-Crew': '1'})[0], 200)
+        self.assertEqual(self.room.lines()[0]['pictures'], [got['name']])
+        c = http.client.HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=10)
+        c.request('GET', '/picture/' + got['name'], headers={'X-Crew': '1'})
+        r = c.getresponse()
+        self.assertEqual((r.status, r.getheader('Content-Type'), r.read()), (200, 'image/png', PNG))
+        self.assertEqual(self.ask('GET', '/picture/' + got['name'])[0], 404, 'not for a picture on another website')
+        self.assertEqual(upload(PNG)[0], 403)
+        self.assertEqual(upload(b'<svg/>', **{'X-Crew': '1'})[0], 400)
+
+    def test_a_picture_is_never_another_file(self):
+        self.room.say('Ann', 'x')
+        for name in ('../chat.jsonl', '..%2Fchat.jsonl', '..\\chat.jsonl', 'chat.jsonl', '', 'a' * 24 + '.png', 'a' * 24 + '.png/../../chat.jsonl'):
+            self.assertEqual(self.ask('GET', '/picture/' + name, **{'X-Crew': '1'})[0], 404, name)
+            self.assertEqual(self.ask('POST', '/say', {'text': 'x', 'pictures': [name]}, **{'X-Crew': '1'})[0], 400, name)
+        for odd in (7, [7], [[]], {'a': 1}, ['x'] * 99):
+            self.assertEqual(self.ask('POST', '/say', {'text': 'x', 'pictures': odd}, **{'X-Crew': '1'})[0], 400, odd)
+        self.assertEqual(len(self.room.lines()), 1)
+
     def test_with_a_key_only_who_has_the_link(self):
         self.room.say('Ann', 'hello')
         locked = crew.server(self.room, 0, 'the-key')
@@ -273,6 +340,8 @@ class Page(Case):
             for headers in ({}, {'X-Crew-Key': 'another'}, {'X-Crew-Key': 'ї'.encode('utf-8').decode('latin-1')}):
                 self.assertEqual(self.ask('GET', '/lines?after=0', **headers)[0], 401)
                 self.assertEqual(self.ask('GET', '/room', **headers)[0], 401)
+                self.assertEqual(self.ask('GET', '/picture/x', **{'X-Crew': '1'}, **headers)[0], 401)
+                self.assertEqual(self.ask('POST', '/picture', 'x', **{'X-Crew': '1'}, **headers)[0], 401)
                 self.assertEqual(self.ask('POST', '/say', {'text': 'publish it'}, **{'X-Crew': '1'}, **headers)[0], 401)
                 self.assertEqual(self.ask('POST', '/pause', {'on': True}, **{'X-Crew': '1'}, **headers)[0], 401)
             self.assertEqual(self.ask('GET', '/')[0], 200, 'the empty page, which says what it needs')

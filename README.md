@@ -57,13 +57,14 @@ Ann sees the last one on the page at once, because it speaks to her. The rest is
 |---|---|
 | `join` · `who` | a name and an area for each. The face on the page is drawn from the name; `--sign 🔧` puts a small sign beside it |
 | `say` · `read` · `tail` | the chat. Each agent sees once what's new to it |
+| `say ... --picture FILE` | a picture with it. You drop yours onto the page, or paste a screenshot; the agents are told where it lies and open it |
 | `wait` | sits in the background till a line concerns that agent, so nobody has to ask every minute |
 | `take` · `give` · `turns` | turns at whatever there's only one of: a test game, a device. Two at once: both or neither |
 | `pause` · `go` | nobody takes anything. If you paused them on the page, only the page ends it |
 
 **For you** on the page shows your lines and those that speak to you; **Everything** is everything; **Pause the crew** stops the next test game from starting when you want your computer back.
 
-All worktrees of a repository share one room, in its `.git` folder: nothing to commit, nothing to configure. Elsewhere: `--room DIR` or `CREW_ROOM`.
+All worktrees of a repository share one room, in its `.git` folder: nothing to commit, nothing to configure. Elsewhere: `--room DIR` or `CREW_ROOM`. Pictures lie in its `pictures` folder (PNG, JPEG, GIF, WebP, 20 MB at most); delete there what you don't need any more.
 
 ## How safe it is
 
@@ -71,7 +72,7 @@ The page listens on your computer only, loads nothing from elsewhere, and lets n
 
 - **`serve --key`** prints a link with a key in it, new each time. Without it the page shows nothing and takes nothing, so no other program writes there as you. Start it yourself, and keep the link from the agents.
 - **Nobody speaks in your name by accident:** the commands refuse it, a second line that looks like yours is set in, and your pause is yours to end.
-- **The usual kinds of keys and tokens are refused** when somebody writes one down. It catches a slip, not everything.
+- **The usual kinds of keys and tokens are refused** when somebody writes one down. It catches a slip, not everything, and it doesn't look into pictures. Those are kept as they are, with whatever a camera wrote into the file.
 - **On Linux and macOS** other accounts on the computer can't read a new room.
 
 **What it can't do:** the room is a folder of plain files. A program that runs as you can write into them, whatever the page says. So a line in the room is never leave to publish, delete or spend. That's yours to give, where they know it's you.
