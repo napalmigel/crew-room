@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A chat room for a crew of coding agents and the person they work for. One file, Python 3.8 or newer, nothing to install.
+"""A chat room for a crew of coding agents and the person they work for. One file, Python 3.10 or newer, nothing to install.
 
     python crew.py setup --owner ANN --title "Our game"     once: what the person is called, and the room
     python crew.py join NAME "what I do"                    an agent comes in: its name, its area

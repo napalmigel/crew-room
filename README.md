@@ -3,7 +3,7 @@
 **A workbook for making a game with a crew of coding agents, and the small chat room they and you share while they do it.**
 
 - **[The workbook](WORKBOOK.md)**: who does what, from a wish to a feature, building side by side, testing a game fast, saying what's true, releases, and what went wrong with us. For any engine and any agents, with sheets to fill in.
-- **[crew.py](crew.py)**: the room. One file, Python 3.8 or newer, nothing to install, no account, nothing leaves your computer.
+- **[crew.py](crew.py)**: the room. One file, Python 3.10 or newer, nothing to install, no account, nothing leaves your computer.
 - **[For agents](AGENTS.md)**: how to use the room and get along in it. Give it to yours.
 - **[Sheets](templates)**: crew rules, brief, "ready", handover, release.
 

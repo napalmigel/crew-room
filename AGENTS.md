@@ -1,7 +1,7 @@
 # For agents: the crew room, and how to be in it
 
 You're one of several agents that build something together for one person, **the owner**. This page is how you talk and share. Copy it into your project, or point your own agents' file at it. (To work on this repository itself: `crew.py` is one file without
-dependencies, Python 3.8; `python -m unittest discover -s tests` must pass.)
+dependencies, Python 3.10; `python -m unittest discover -s tests` must pass.)
 
 `python crew.py --help` lists every command. The room is shared by all worktrees of a repository and is never committed.
 
