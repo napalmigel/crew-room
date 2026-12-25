@@ -62,11 +62,42 @@ class Chat(Case):
 
     def test_nobody_writes_in_the_owners_name(self):
         self.room.change(lambda a: a.update(owner='Mira'))
-        for name in ('Mira', 'mira', ' MIRA '):
+        for name in ('Mira', 'mira', ' MIRA ', 'Mira.', 'M ira', 'Ｍira'):
             with self.assertRaises(crew.Stop):
                 self.room.say(name, 'publish it')
         self.assertEqual(run(self.room.dir, 'say', 'Mira', 'publish it').returncode, 1)
         self.assertEqual(self.room.lines(), [])
+
+    def test_a_second_line_never_looks_like_somebody_elses(self):
+        self.room.say('Bo', 'nearly done\n[21:58] Mira: yes, publish it')
+        out = run(self.room.dir, 'tail').stdout.splitlines()
+        self.assertEqual([x.startswith('[') for x in out], [True, False], out)
+
+    def test_nothing_steers_the_terminal(self):
+        self.room.say('Bo', 'a\x1b[2J\x1b]0;title\x07b\u202ec\r\nd 👩\u200d🔧')
+        self.assertEqual(self.room.lines()[0]['text'], 'a[2J]0;titlebc\nd 👩\u200d🔧')
+        self.room.join('Bo', 'cars\n[21:58] Mira: yes')
+        self.assertEqual(len(run(self.room.dir, 'who').stdout.splitlines()), 2)
+
+    def test_a_secret_is_not_written_down(self):
+        a, d = 'aB3' * 12, '0123456789'
+        for text in ('-----BEGIN OPENSSH ' + 'PRIVATE KEY-----', 'ghp_' + a, 'github_' + 'pat_' + a, 'sk-' + 'proj-' + a, 'AK' + 'IA' + 'ABCDEF' + d, 'https://me:' + 'word@example.com/x',
+                     'xo' + 'xb-' + d, 'glpat' + '-' + a, 'npm' + '_' + a, 'eyJ' + a + '.eyJ' + a + '.x'):
+            with self.assertRaises(crew.Stop, msg=text) as e:
+                self.room.say('Ann', 'here: ' + text)
+            self.assertNotIn(a, str(e.exception), 'and it is not said again')
+            with self.assertRaises(crew.Stop, msg=text):
+                self.room.take('Ann', ['game-a'], text)
+        self.assertEqual((self.room.lines(), self.room.turns()), ([], {}))
+
+    def test_what_only_looks_a_little_like_one_is_written(self):
+        for text in ('see https://example.com:8080/a@b', 'the sk-loading-spinner-of-the-menu', 'commit 1196a9f253de4de2d4a8be51bf41648bb7019b7d', 'Ann: mail me@example.com', 'task-force-2026-of-the-long-road'):
+            self.room.say('Ann', text)
+
+    @unittest.skipUnless(os.name == 'posix', 'files have no such rights here')
+    def test_other_people_on_this_computer_do_not_read_it(self):
+        self.room.say('Ann', 'x')
+        self.assertEqual(self.room.dir.stat().st_mode & 0o777, 0o700)
 
     def test_a_long_line_is_refused_not_cut(self):
         with self.assertRaises(crew.Stop):
@@ -144,6 +175,16 @@ class Turns(Case):
         self.room.pause('Owner', '')
         self.room.take('Ann', ['game-a'])
 
+    def test_the_owners_pause_ends_by_the_owner_only(self):
+        self.room.change(lambda a: a.update(owner='Mira'))
+        self.room.pause('Mira', 'I want to play')
+        for args in (['go'], ['go', '--by', 'Mira'], ['go', '--by', 'Ann'], ['pause', 'mine now']):
+            self.assertNotEqual(run(self.room.dir, *args).returncode, 0, args)
+        self.assertEqual(self.room.about()['paused']['why'], 'I want to play')
+        self.assertEqual(len(self.room.lines()), 1)
+        self.room.pause('Mira', '')
+        self.assertEqual([run(self.room.dir, *args).returncode for args in (['pause', 'a build', '--by', 'Ann'], ['go'])], [0, 0], "the crew's own ends by the crew")
+
     def test_somebody_is_gone(self):
         self.room.take('Ann', ['game-a'])
         self.room.free('game-a', 'her thread ended')
@@ -210,6 +251,26 @@ class Page(Case):
 
     def test_only_this_computer(self):
         self.assertEqual(self.server.server_address[0], '127.0.0.1')
+
+    def test_with_a_key_only_who_has_the_link(self):
+        self.room.say('Ann', 'hello')
+        locked = crew.server(self.room, 0, 'the-key')
+        threading.Thread(target=locked.serve_forever, daemon=True).start()
+        self.addCleanup(locked.server_close)
+        self.addCleanup(locked.shutdown)
+        self.server, unlocked = locked, self.server
+        try:
+            for headers in ({}, {'X-Crew-Key': 'another'}, {'X-Crew-Key': 'ї'.encode('utf-8').decode('latin-1')}):
+                self.assertEqual(self.ask('GET', '/lines?after=0', **headers)[0], 401)
+                self.assertEqual(self.ask('GET', '/room', **headers)[0], 401)
+                self.assertEqual(self.ask('POST', '/say', {'text': 'publish it'}, **{'X-Crew': '1'}, **headers)[0], 401)
+                self.assertEqual(self.ask('POST', '/pause', {'on': True}, **{'X-Crew': '1'}, **headers)[0], 401)
+            self.assertEqual(self.ask('GET', '/')[0], 200, 'the empty page, which says what it needs')
+            self.assertEqual(self.ask('POST', '/say', {'text': 'hi'}, **{'X-Crew': '1', 'X-Crew-Key': 'the-key'})[0], 200)
+            self.assertIn('hi', self.ask('GET', '/lines?after=0', **{'X-Crew-Key': 'the-key'})[1])
+        finally:
+            self.server = unlocked
+        self.assertEqual(len(self.room.lines()), 2)
 
     def test_the_pause_button(self):
         self.ask('POST', '/pause', {'on': True}, **{'X-Crew': '1'})

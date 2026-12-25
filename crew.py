@@ -13,9 +13,9 @@
     python crew.py give NAME THING[,THING]                  done: somebody else's turn
     python crew.py free THING "why"                         its holder is gone (said in the chat)
     python crew.py turns                                    who has what
-    python crew.py pause "why" | go                         nobody may take anything till "go"
+    python crew.py pause "why" | go                         nobody may take anything till "go" (the owner's own pause ends on the page only)
 
-    python crew.py serve [PORT]                             the page for the owner: http://127.0.0.1:8766, this computer only
+    python crew.py serve [PORT] [--key]                     the page for the owner: http://127.0.0.1:8766, this computer only; --key: only for who has the link
     python crew.py where                                    the folder the room is in
 
 The room is a folder of plain files. In a git repository it lies in the repository's own .git folder: all worktrees share it, and it's never committed.
@@ -23,21 +23,31 @@ Somewhere else: --room DIR, or the environment variable CREW_ROOM.
 
 A line here is news, a wish or a question. It is never leave to publish, push, delete or spend anything: see AGENTS.md."""
 import argparse
+import base64
 import contextlib
+import hashlib
+import hmac
 import http.server
 import json
 import os
 import pathlib
 import re
+import secrets
 import socket
 import subprocess
 import sys
 import time
+import unicodedata
 
 PORT = 8766
 NAME_MOST, TEXT_MOST, BODY_MOST = 24, 4000, 1_000_000
 COLOURS = ['#f0a04b', '#5cb8f0', '#e6d25a', '#f07c6a', '#b79cf2', '#4fd0b5', '#e88bb8', '#a8c86a']
 HELD = 3                        # the exit code when it isn't your turn: scripts can stop on it
+
+# what the usual keys look like. (It catches a slip, not somebody who wants to: everything said here is read by every agent, and goes where they send what they read)
+SECRETS = {'a private key': r'-----BEGIN [A-Z ]*PRIVATE KEY', 'a GitHub token': r'\b(gh[pousr]_[A-Za-z0-9]{30}|github_pat_\w{30})', 'a GitLab token': r'\bglpat-[\w-]{20}',
+           'an API key': r'\b(sk-(?=[\w-]*\d)[\w-]{20}|AIza[\w-]{30}|AKIA[0-9A-Z]{16}\b)', 'a Slack token': r'\bxox[a-z]-[\w-]{10}', 'an npm token': r'\bnpm_[A-Za-z0-9]{30}',
+           'an address with a password in it': r'://[^\s/:@]+:[^\s/@]+@', 'a login token': r'\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.'}
 
 
 class Stop(Exception):
@@ -65,6 +75,26 @@ def clean(name):
     return name
 
 
+def plain(text):
+    """Text as it may stand in the room: no signs that steer a terminal or turn the writing round, and no secrets."""
+    text = re.sub('\r\n|[\r\x85\u2028\u2029]', '\n', str(text))
+    text = ''.join(c for c in text if c in '\n\t' or not (unicodedata.category(c) in ('Cc', 'Cs') or '\u202a' <= c <= '\u202e' or '\u2066' <= c <= '\u2069')).strip()
+    for what, how in SECRETS.items():
+        if re.search(how, text):
+            raise Stop(f'not written: that looks like {what}. Everybody here reads the room. Say where it is kept, not what it is')
+    return text
+
+
+def short(text, most):
+    return ' '.join(plain(text).split())[:most]
+
+
+def same(a, b):
+    """Do two names read alike? "ann", "Ann." and "A nn" are Ann."""
+    a, b = (''.join(c for c in unicodedata.normalize('NFKC', x).casefold() if c.isalnum()) for x in (a, b))
+    return a == b
+
+
 def clock(t):
     return time.strftime('%H:%M', time.localtime(t))
 
@@ -75,12 +105,15 @@ class Room:
         self.log = self.dir / 'chat.jsonl'
         self.turns_dir = self.dir / 'turns'
 
+    def make(self):
+        self.dir.mkdir(mode=0o700 if os.name == 'posix' else 0o777, parents=True, exist_ok=True)       # (other people with an account here don't read it)
+
     # ---- files that several programs write
 
     @contextlib.contextmanager
     def lock(self):
         """One writer at a time. (Two programs that append at once can lose a line on Windows.)"""
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.make()
         path, end = self.dir / 'lock', time.time() + 10
         while True:
             try:
@@ -125,7 +158,7 @@ class Room:
     def not_owner(self, name):
         """The owner speaks on the page only: a line with their name on it that an agent wrote would look like their word."""
         name = clean(name)
-        if name.casefold() == self.about()['owner'].casefold():
+        if same(name, self.about()['owner']):
             raise Stop(f'{name} is the owner here, and writes on the page. Take a name of your own.')
         return name
 
@@ -134,7 +167,7 @@ class Room:
 
         def put(a):
             was = a['crew'].get(name, {})
-            a['crew'][name] = {'does': does[:80], 'colour': was.get('colour') or COLOURS[len(a['crew']) % len(COLOURS)]}
+            a['crew'][name] = {'does': short(does, 80), 'colour': was.get('colour') or COLOURS[len(a['crew']) % len(COLOURS)]}
         self.change(put)
 
     # ---- the chat
@@ -148,7 +181,7 @@ class Room:
         return out
 
     def put(self, name, text):
-        text = text.strip()
+        text = plain(text)
         if not text:
             raise Stop('nothing to say')
         if len(text) > TEXT_MOST:
@@ -168,7 +201,7 @@ class Room:
         at = int(mark.read_text() or 0) if mark.exists() else 0
         every = self.lines()
         if not keep:
-            self.dir.mkdir(parents=True, exist_ok=True)
+            self.make()
             mark.write_text(str(every[-1]['n'] if every else 0))
         return [e for e in every if e['n'] > at and e['who'] != name]
 
@@ -204,7 +237,7 @@ class Room:
         return {p.stem: self.read_json(p, {}) for p in sorted(self.turns_dir.glob('*.json'))} if self.turns_dir.exists() else {}
 
     def take(self, name, things, why=''):
-        name = self.not_owner(name)
+        name, why = self.not_owner(name), short(why, 200)
         with self.lock():
             paused = self.about()['paused']
             if paused:
@@ -217,7 +250,7 @@ class Room:
                     raise Stop(f"{thing}: {h.get('by')} has it since {clock(h.get('t', 0))}" + (f" ({h['why']})" if h.get('why') else ''), HELD)
             self.turns_dir.mkdir(parents=True, exist_ok=True)
             for thing in things:
-                self.write(self.turn(thing), {'by': name, 't': time.time(), 'why': why[:200]})
+                self.write(self.turn(thing), {'by': name, 't': time.time(), 'why': why})
 
     def give(self, name, things):
         name = clean(name)
@@ -232,6 +265,7 @@ class Room:
                     self.turn(thing).unlink()
 
     def free(self, thing, why, by='crew'):
+        why = short(why, 200)
         with self.lock():
             h = self.turns().get(thing)
             if h:
@@ -240,14 +274,20 @@ class Room:
             self.put(by, f"{thing} was {h.get('by')}'s and is free now: {why}")
 
     def pause(self, by, why):
+        why = short(why, 200)
+
         def put(a):
-            a['paused'] = {'by': by, 't': time.time(), 'why': why[:200]} if why else None
+            was = a['paused']
+            if was and was['by'] == a['owner'] != by:
+                raise Stop(f"{a['owner']} paused the crew, and ends it on the page", HELD)
+            a['paused'] = {'by': by, 't': time.time(), 'why': why} if why else None
         self.change(put)
         self.put(by, f'All: PAUSE. {why}. Shut what runs, take nothing, no script that waits for a turn.' if why else 'All: the pause is over, go on.')
 
 
 def show(e):
-    return f"[{clock(e['t'])}] {e['who']}: {e['text']}"
+    text = e['text'].replace('\n', '\n        ')               # (set in, so that nobody's second line looks like a line of somebody else)
+    return f"[{clock(e['t'])}] {e['who']}: {text}"
 
 
 # ------------------------------------------------------------------------------------------
@@ -305,7 +345,10 @@ $('pause').textContent=room.paused?'Go on':'Pause the crew'}
 // what went wrong: with what the owner sent, till they try again; with the room itself, till it answers
 let notSent='',gone='';const tell=()=>{const x=notSent||gone;if($('bad').textContent!==x)$('bad').textContent=x}
 const GONE="The room doesn't answer. Is \"crew.py serve\" still running?"
-async function ask(to,opt){let r;try{r=await fetch(to,opt)}catch(e){throw Error(GONE)}if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||GONE);return r.json()}
+// the key comes behind the # of the link: that part never leaves the browser by itself
+let key='';const kept=k=>{try{if(k)localStorage.crewKey=k;return localStorage.crewKey||''}catch(e){return k||''}}
+const takeKey=()=>{key=kept(location.hash.slice(1));if(location.hash)history.replaceState(null,'','/')};takeKey();addEventListener('hashchange',()=>{takeKey();pull()})
+async function ask(to,opt={}){let r;try{r=await fetch(to,{...opt,headers:{...opt.headers,'X-Crew-Key':key}})}catch(e){throw Error(GONE)}if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||GONE);return r.json()}
 async function post(to,data){try{await ask(to,{method:'POST',headers:{'Content-Type':'application/json','X-Crew':'1'},body:JSON.stringify(data)});notSent=''}catch(e){notSent='Not sent. '+e.message}tell();return !notSent}
 async function pull(){try{const was=JSON.stringify([room.owner,room.crew]);room=await ask('/room');head()
 const r=(await ask('/lines?after='+n)).filter(e=>e.n>n);if(r.length){all.push(...r);n=r[r.length-1].n}       // (two pulls at once bring the same lines)
@@ -319,14 +362,28 @@ pull().then(()=>{log.scrollTop=log.scrollHeight});setInterval(pull,1500)
 </script>'''
 
 
-def handler(room):
+def only_ours():
+    """What the browser may run on the page: this script. Nothing from elsewhere is loaded, nothing is sent elsewhere."""
+    script = PAGE.partition('<script>')[2].partition('</script>')[0]
+    mark = base64.b64encode(hashlib.sha256(script.encode('utf-8')).digest()).decode()
+    return f"default-src 'none'; script-src 'sha256-{mark}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+
+def handler(room, key=''):
+    policy = only_ours()
+
     class Page(http.server.BaseHTTPRequestHandler):
+        timeout = 30                                   # (seconds: nobody keeps a line open for nothing)
+
         def answer(self, code, body, kind='application/json'):
             data = body.encode('utf-8')
             self.send_response(code)
             self.send_header('Content-Type', kind + '; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', policy)
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -334,10 +391,18 @@ def handler(room):
         def ours(self):                                # (no other web page reads or writes here through the browser)
             return self.headers.get('Host', '').rsplit(':', 1)[0] in ('127.0.0.1', 'localhost')
 
+        def known(self):                               # (with --key: only who has the link)
+            return not key or hmac.compare_digest(self.headers.get('X-Crew-Key', '').encode('utf-8'), key.encode('utf-8'))
+
+        def no_key(self):
+            self.answer(401, json.dumps({'error': 'This page needs its key: open the whole link that "crew.py serve --key" printed.'}))
+
         def do_GET(self):
             if not self.ours():
                 return self.answer(403, '{}')
             path, _, query = self.path.partition('?')
+            if path != '/' and not self.known():
+                return self.no_key()
             if path == '/lines':
                 at = query.partition('after=')[2]
                 return self.answer(200, json.dumps([e for e in room.lines() if e['n'] > int(at if at.isdigit() else 0)], ensure_ascii=False))
@@ -350,6 +415,8 @@ def handler(room):
         def do_POST(self):
             if not self.ours() or self.headers.get('X-Crew') != '1':       # (a header of our own: a browser asks first, and gets no answer)
                 return self.answer(403, '{}')
+            if not self.known():
+                return self.no_key()
             try:
                 size = int(self.headers.get('Content-Length', 0))
                 if not 0 < size <= BODY_MOST:
@@ -380,8 +447,8 @@ class Server(http.server.ThreadingHTTPServer):
         super().server_bind()
 
 
-def server(room, port=PORT):
-    return Server(('127.0.0.1', port), handler(room))
+def server(room, port=PORT, key=''):
+    return Server(('127.0.0.1', port), handler(room, key))
 
 
 # ------------------------------------------------------------------------------------------
@@ -413,7 +480,7 @@ def main(argv=None):
     add('turns')
     add('pause', 'why', by={'default': 'crew'})
     add('go', by={'default': 'crew'})
-    add('serve', 'port?', kind=int)
+    add('serve', 'port?', kind=int, key={'action': 'store_true'})
     add('where')
     a = ap.parse_args(argv)
     room = Room(a.room or default_room())
@@ -432,7 +499,7 @@ def main(argv=None):
             owner = clean(a.owner) if a.owner else None
 
             def put(r):
-                r['owner'], r['title'] = owner or r['owner'], (a.title or r['title'])[:60]
+                r['owner'], r['title'] = owner or r['owner'], short(a.title or r['title'], 60)
             room.change(put)
             print(f"{room.about()['title']}, {room.about()['owner']}'s: {room.dir}")
         elif a.do == 'join':
@@ -467,14 +534,16 @@ def main(argv=None):
             for k, v in room.turns().items():
                 print(f"{k}: {v.get('by')} since {clock(v.get('t', 0))}" + (f" ({v['why']})" if v.get('why') else ''))
         elif a.do in ('pause', 'go'):
-            room.pause(a.by, a.why if a.do == 'pause' else '')
+            room.pause(room.not_owner(a.by), a.why if a.do == 'pause' else '')
         elif a.do == 'serve':
             port = a.port or PORT
             try:
-                page = server(room, port)
+                key = secrets.token_urlsafe(18) if a.key else ''
+                page = server(room, port, key)
             except OSError as e:
                 raise Stop(f'no page on port {port} ({e.strerror}). If another room has it: serve {port + 1}') from e
-            print(f'http://127.0.0.1:{port}  (this computer only; Ctrl+C ends it)', flush=True)
+            print(f'http://127.0.0.1:{port}' + (f'/#{key}\nOpen it, and show the link to nobody, agents too: who has it writes as you. A new one each time.' if key else ''))
+            print('(this computer only; Ctrl+C ends it)', flush=True)
             with contextlib.suppress(KeyboardInterrupt):
                 page.serve_forever()
         elif a.do == 'where':
