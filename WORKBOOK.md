@@ -221,6 +221,7 @@ What made it fast wasn't mainly the clock:
 What made it true:
 
 - **Test the test.** A case that passes can check the wrong thing: ours was green while an outline stood on the wrong side of the car. Look at each new thing once with your own eyes, on more than one car.
+- **A test says how many it checked.** "Good" was once 0 of 0.
 - **Press the real key once.** `throw()` worked in every test. Its button never had.
 - **Worn, bent, odd ones,** not only the fresh one: gear engaged, lights on, wheel turned, the dented car, the old save.
 - **Believe the log over your own measure.** We once called something mended because our numbers were quiet, while the game's log still said it wasn't.
@@ -348,6 +349,8 @@ A long conversation makes an agent slower and vaguer, and one day it's cut. So w
 | | Helped most | Cost most |
 |---|---|---|
 | **Tiller,** lead | The owner's sentences in their own words, with the hour. My two worst mistakes of the day came from reading one my own way | Reading the end of a long message and not its middle, and once a sentence in a report that was surer than I was |
+| **Spanner,** cars and parts | One picture beside every row of good numbers: a test had passed while the thing it checked was drawn on the wrong side of the car | Taking a guess from file names for a fact, writing it down and building on it, when one look at one car would have shown it was wrong |
+| **Kettle,** the player's body, things in cars | The real cars' files, read outside the game. In one minute they showed *why*, where an evening of looking would only have shown *that* | A row of "good" that had tested nothing: 0 of 0. Now each says how many it asked |
 | **Dipstick,** fluids, electrics | Switching off one step at a time until the fault was gone. With the game's physics in a small program without a window, a crash nobody had understood for a day had its cause in half an hour | Stretching that same program to questions it can't answer, when ten minutes in the real game settled both |
 | **Odo,** the road, the shop page | A game set up as new, with real keys and clicks: a stranger's first ten minutes answered in seconds what reading the code had left open | Reading a website's rules with a script, some fifty requests in a few minutes. It locked out the whole computer. One page at a time, saved, would have been enough |
 | **Magpie,** the world, others on a server | A script that plays the whole round in two games and says ok or FAIL, a line each: it caught what the button alone would never have shown | Believing the first good explanation. One more question to the running game showed that it wasn't the whole of it |
