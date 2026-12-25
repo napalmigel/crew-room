@@ -46,6 +46,20 @@ class Chat(Case):
         self.assertEqual(len(lines), 120)
         self.assertEqual([e['n'] for e in lines], list(range(1, 121)))
 
+    def test_copied_text_with_odd_line_ends_is_not_lost(self):
+        said = ['before', 'copied:\u2028from a page', 'or\u2029this', 'or\x85that', 'after']
+        for text in said:
+            self.room.say('Ann', text)
+        self.assertEqual([e['n'] for e in self.room.lines()], [1, 2, 3, 4, 5])
+        self.assertEqual(len(self.room.unread('Bo')), 5)
+
+    def test_lines_an_older_version_wrote_with_them_are_there_too(self):
+        self.room.say('Ann', 'before')
+        with open(self.room.log, 'a', encoding='utf-8', newline='\n') as f:
+            f.write('{"t": 1, "who": "Bo", "text": "copied:\u2028from a page"}\n')
+        self.room.say('Ann', 'after')
+        self.assertEqual([(e['n'], e['who']) for e in self.room.lines()], [(1, 'Ann'), (2, 'Bo'), (3, 'Ann')])
+
     def test_nobody_writes_in_the_owners_name(self):
         self.room.change(lambda a: a.update(owner='Mira'))
         for name in ('Mira', 'mira', ' MIRA '):
@@ -114,6 +128,12 @@ class Turns(Case):
             self.room.take('Bo', ['game-a', 'game-b'])
         self.assertEqual(list(self.room.turns()), ['game-b'], 'the first was not kept')
 
+    def test_nothing_is_not_a_turn(self):
+        for things in ('', ' , '):
+            self.assertEqual(run(self.room.dir, 'take', 'Ann', things).returncode, 1)
+        self.assertEqual(run(self.room.dir, 'take', 'Ann', 'game-a, game-b').returncode, 0)
+        self.assertEqual(list(self.room.turns()), ['game-a', 'game-b'])
+
     def test_a_pause_stops_the_next_turn(self):
         self.room.pause('Owner', 'I want to play')
         with self.assertRaises(crew.Stop) as e:
@@ -167,6 +187,21 @@ class Page(Case):
         got = json.loads(self.ask('GET', '/lines?after=0')[1])
         self.assertEqual((got[0]['who'], got[0]['text']), ('Owner', 'hi <b>all</b>'))
         self.assertEqual(json.loads(self.ask('GET', '/lines?after=1')[1]), [])
+
+    def test_what_is_refused_says_why_and_the_page_can_show_it(self):
+        for text in ('x' * (crew.TEXT_MOST + 1), 'ї' * 50000):
+            code, said = self.ask('POST', '/say', {'text': text}, **{'X-Crew': '1'})
+            self.assertEqual(code, 400)
+            self.assertIn(f'{crew.TEXT_MOST} at most', json.loads(said)['error'])
+        self.assertEqual(self.ask('POST', '/say', {'text': 'ї' * crew.TEXT_MOST}, **{'X-Crew': '1'})[0], 200, 'letters count, not bytes')
+
+    def test_two_pages_never_share_a_port(self):
+        port = self.server.server_address[1]
+        with self.assertRaises(OSError):
+            crew.server(self.room, port).server_close()
+        again = run(self.room.dir, 'serve', str(port))
+        self.assertEqual(again.returncode, 1)
+        self.assertIn(f'serve {port + 1}', again.stderr)
 
     def test_other_pages_are_kept_out(self):
         self.assertEqual(self.ask('POST', '/say', {'text': 'x'})[0], 403, 'no header of ours')

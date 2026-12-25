@@ -29,12 +29,13 @@ import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import time
 
 PORT = 8766
-NAME_MOST, TEXT_MOST = 24, 4000
+NAME_MOST, TEXT_MOST, BODY_MOST = 24, 4000, 1_000_000
 COLOURS = ['#f0a04b', '#5cb8f0', '#e6d25a', '#f07c6a', '#b79cf2', '#4fd0b5', '#e88bb8', '#a8c86a']
 HELD = 3                        # the exit code when it isn't your turn: scripts can stop on it
 
@@ -141,7 +142,7 @@ class Room:
     def lines(self):
         out = []
         if self.log.exists():
-            for i, s in enumerate(self.log.read_text(encoding='utf-8').splitlines()):
+            for i, s in enumerate(self.log.read_text(encoding='utf-8').split('\n')):     # (splitlines() also cuts at U+2028, which copied text can hold)
                 with contextlib.suppress(ValueError):
                     out.append({**json.loads(s), 'n': i + 1})
         return out
@@ -272,11 +273,12 @@ header button{padding:7px 14px;background:#343a3f;color:#cfd2d0;font-weight:600}
 .m.me .body{background:#24302a;border-radius:8px;padding:6px 12px 8px;margin-top:-6px}
 .m.you .body{border-left:3px solid #7fe08f;padding-left:12px}
 .rest{margin:0 0 18px 52px;background:none;padding:0;color:#8d9396;font-weight:400;font-size:14px;display:block;text-align:left}
+#bad{padding:8px 16px;background:#5a2f22;color:#ffe2d2}#bad:empty{display:none}
 form{display:flex;gap:8px;padding:10px 16px;background:#24282c}
 textarea{flex:1;resize:none;height:44px;background:#15181a;color:inherit;border:1px solid #3a4045;border-radius:6px;padding:8px;font:inherit}
 </style>
 <header><b id="title">Crew room</b><button data-v="you">For you</button><button data-v="all">Everything</button><button id="pause">Pause the crew</button></header>
-<div id="turns"></div><div id="log"></div>
+<div id="turns"></div><div id="log"></div><div id="bad" role="alert"></div>
 <form id="f"><textarea id="t" autofocus placeholder="Write to everybody (Enter sends, Shift+Enter: a new line)"></textarea><button>Send</button></form>
 <script>
 const $=id=>document.getElementById(id),log=$('log'),t=$('t'),open=new Set()
@@ -300,11 +302,16 @@ document.querySelectorAll('header [data-v]').forEach(b=>b.classList.toggle('on',
 function head(){$('title').textContent=document.title=room.title;const T=$('turns');T.className=room.paused?'paused':''
 T.textContent=room.paused?'Paused: '+room.paused.why:Object.entries(room.turns).map(([k,v])=>k+': '+v.by+(v.why?' ('+v.why+')':'')).join('   ·   ')
 $('pause').textContent=room.paused?'Go on':'Pause the crew'}
-const post=(to,data)=>fetch(to,{method:'POST',headers:{'Content-Type':'application/json','X-Crew':'1'},body:JSON.stringify(data)})
-async function pull(){try{const was=JSON.stringify([room.owner,room.crew]);room=await(await fetch('/room')).json();head()
-const r=await(await fetch('/lines?after='+n)).json();if(r.length){all.push(...r);n=r[r.length-1].n}
-if(r.length||was!==JSON.stringify([room.owner,room.crew]))draw()}catch(e){}}
-async function send(){const text=t.value.trim();if(!text)return;t.value='';await post('/say',{text});await pull();log.scrollTop=log.scrollHeight}
+// what went wrong: with what the owner sent, till they try again; with the room itself, till it answers
+let notSent='',gone='';const tell=()=>{const x=notSent||gone;if($('bad').textContent!==x)$('bad').textContent=x}
+const GONE="The room doesn't answer. Is \"crew.py serve\" still running?"
+async function ask(to,opt){let r;try{r=await fetch(to,opt)}catch(e){throw Error(GONE)}if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||GONE);return r.json()}
+async function post(to,data){try{await ask(to,{method:'POST',headers:{'Content-Type':'application/json','X-Crew':'1'},body:JSON.stringify(data)});notSent=''}catch(e){notSent='Not sent. '+e.message}tell();return !notSent}
+async function pull(){try{const was=JSON.stringify([room.owner,room.crew]);room=await ask('/room');head()
+const r=(await ask('/lines?after='+n)).filter(e=>e.n>n);if(r.length){all.push(...r);n=r[r.length-1].n}       // (two pulls at once bring the same lines)
+if(r.length||was!==JSON.stringify([room.owner,room.crew]))draw();gone=''}catch(e){gone=e.message}tell()}
+async function send(){const text=t.value.trim();if(!text||t.readOnly)return;t.readOnly=true;const ok=await post('/say',{text});t.readOnly=false
+if(ok){t.value='';await pull();log.scrollTop=log.scrollHeight}}
 document.querySelectorAll('header [data-v]').forEach(b=>b.onclick=()=>{view=localStorage.crewView=b.dataset.v;draw();log.scrollTop=log.scrollHeight})
 $('pause').onclick=async()=>{await post('/pause',{on:!room.paused});await pull()}
 $('f').onsubmit=e=>{e.preventDefault();send()};t.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}
@@ -345,7 +352,9 @@ def handler(room):
                 return self.answer(403, '{}')
             try:
                 size = int(self.headers.get('Content-Length', 0))
-                data = json.loads(self.rfile.read(min(20000, size)))
+                if not 0 < size <= BODY_MOST:
+                    raise Stop('nothing in it, or far too much')
+                data = json.loads(self.rfile.read(size))
                 owner = room.about()['owner']
                 if self.path == '/say':
                     room.put(owner, str(data['text']))
@@ -362,8 +371,17 @@ def handler(room):
     return Page
 
 
+class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_address = os.name != 'nt'               # (on Windows that lets a second program sit on the same port, and nobody knows who answers)
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def server(room, port=PORT):
-    return http.server.ThreadingHTTPServer(('127.0.0.1', port), handler(room))
+    return Server(('127.0.0.1', port), handler(room))
 
 
 # ------------------------------------------------------------------------------------------
@@ -376,10 +394,10 @@ def main(argv=None):
     ap.add_argument('--room')
     sub = ap.add_subparsers(dest='do', required=True, metavar='COMMAND')
 
-    def add(name, *args, **flags):
+    def add(name, *args, kind=str, **flags):
         p = sub.add_parser(name)
         for a in args:
-            p.add_argument(a.rstrip('?'), **({'nargs': '?', 'default': ''} if a.endswith('?') else {}))
+            p.add_argument(a.rstrip('?'), type=kind, **({'nargs': '?', 'default': kind()} if a.endswith('?') else {}))
         for f, kw in flags.items():
             p.add_argument('--' + f, **kw)
     add('setup', owner={}, title={})
@@ -387,7 +405,7 @@ def main(argv=None):
     add('say', 'name', 'text')
     add('read', 'name')
     add('wait', 'name', lead={'action': 'store_true'}, seconds={'type': float, 'default': 3600})
-    add('tail', 'count?')
+    add('tail', 'count?', kind=int)
     add('who')
     add('take', 'name', 'things', 'why?')
     add('give', 'name', 'things')
@@ -395,7 +413,7 @@ def main(argv=None):
     add('turns')
     add('pause', 'why', by={'default': 'crew'})
     add('go', by={'default': 'crew'})
-    add('serve', 'port?')
+    add('serve', 'port?', kind=int)
     add('where')
     a = ap.parse_args(argv)
     room = Room(a.room or default_room())
@@ -406,8 +424,10 @@ def main(argv=None):
             print(f"PAUSED by {paused['by']} at {clock(paused['t'])}: {paused['why']}. Take nothing, start nothing.")
         print('\n'.join(map(show, list_)) or '(nothing new)')
 
-    things = [x for x in getattr(a, 'things', '').split(',') if x]
+    things = [x.strip() for x in getattr(a, 'things', '').split(',') if x.strip()]
     try:
+        if a.do in ('take', 'give') and not things:
+            raise Stop('which thing? A word, or several with commas: game-a,game-b')
         if a.do == 'setup':
             owner = clean(a.owner) if a.owner else None
 
@@ -426,7 +446,7 @@ def main(argv=None):
         elif a.do == 'wait':
             told(room.wait(room.not_owner(a.name), a.seconds, a.lead))
         elif a.do == 'tail':
-            told(room.lines()[-int(a.count or 20):])
+            told(room.lines()[-(a.count or 20):])
         elif a.do == 'who':
             r = room.about()
             print(f"{r['owner']}: the owner")
@@ -449,10 +469,14 @@ def main(argv=None):
         elif a.do in ('pause', 'go'):
             room.pause(a.by, a.why if a.do == 'pause' else '')
         elif a.do == 'serve':
-            port = int(a.port or PORT)
+            port = a.port or PORT
+            try:
+                page = server(room, port)
+            except OSError as e:
+                raise Stop(f'no page on port {port} ({e.strerror}). If another room has it: serve {port + 1}') from e
             print(f'http://127.0.0.1:{port}  (this computer only; Ctrl+C ends it)', flush=True)
             with contextlib.suppress(KeyboardInterrupt):
-                server(room, port).serve_forever()
+                page.serve_forever()
         elif a.do == 'where':
             print(room.dir)
     except Stop as e:
