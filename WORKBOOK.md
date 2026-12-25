@@ -338,6 +338,7 @@ A long conversation makes an agent slower and vaguer, and one day it's cut. So w
 | A website shut out the owner's address after a script had read some fifty pages | One page at a time; what's read is kept |
 | The lead overlooked the line that said so | The waiting program prints everything unread, not only what's addressed to you |
 | A script took the game the second it was free, out of turn | No scripts that wait for a turn |
+| The lead's test emptied a folder under another builder's running game. Each had taken their own window, but the tool kept one folder for all | Every window has folders of its own. Whatever is shared is a thing to take, not only the window |
 | A comfort nobody had asked for was built to the end, then turned round | A picture of the card after the first ten minutes |
 | Release notes said "your road goes on"; nobody had tried that update | A promise in the notes is a test |
 | An old release's page showed pictures from another server | A release carries its own pictures |
